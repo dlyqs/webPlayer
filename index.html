@@ -3,59 +3,61 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>MKV Multi Audio Demo</title>
+    <title>Helper HLS Demo</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <main>
-      <h1>MKV 多音轨浏览器 Demo</h1>
-      <p>Demo 1: 读取音轨；Demo 2: 选音轨 remux 到 MP4 并播放；Demo 2.5: 切轨后恢复进度。</p>
+      <h1>Demo 3A: 本地 Helper + HLS 多音轨</h1>
+      <p>网页通过本地 helper（ffprobe/ffmpeg）播放本地大文件并支持切轨。</p>
 
       <section class="card">
-        <label for="file">选择本地 MKV</label>
-        <input id="file" type="file" accept=".mkv,video/*" />
-        <div class="row">
-          <button id="analyze">Demo 1: 读取音轨</button>
-          <button id="loadFfmpeg">预加载 FFmpeg</button>
+        <div class="row wrap">
+          <label for="helperBase">Helper 地址</label>
+          <input id="helperBase" value="http://127.0.0.1:8848" />
+          <button id="health">连通性检查</button>
+          <button id="openHelper">打开 Helper 页面</button>
+        </div>
+
+        <div class="row wrap">
+          <label for="filePath">媒体绝对路径</label>
+          <input id="filePath" placeholder="例如 /Users/you/Videos/test.mkv" />
+          <button id="pickFile">选择文件</button>
+          <button id="probe">读取轨道</button>
         </div>
       </section>
 
       <section class="card">
-        <h2>轨道列表（MediaInfo）</h2>
-        <pre id="trackOut">尚未解析</pre>
-      </section>
-
-      <section class="card">
-        <h2>Demo 2 / 2.5</h2>
+        <h2>轨道信息</h2>
+        <pre id="trackOut">尚未读取</pre>
         <div class="row wrap">
-          <label for="trackSelect">选择音轨</label>
+          <label for="trackSelect">音轨</label>
           <select id="trackSelect"></select>
-          <label for="clipSeconds">截取秒数(0=全片)</label>
-          <input id="clipSeconds" type="number" min="0" step="10" value="120" />
-          <label for="aacFallback">不兼容音轨转 AAC</label>
-          <input id="aacFallback" type="checkbox" checked />
-          <button id="remuxPlay">Remux 并播放</button>
-          <button id="switchTrack">切轨（保留时间）</button>
-        </div>
-        <div class="row wrap">
-          <label for="subtitleSelect">内封字幕</label>
+          <label for="subtitleSelect">字幕</label>
           <select id="subtitleSelect"></select>
-          <button id="loadSubtitle">加载并显示字幕</button>
+          <button id="startPlay">启动并播放</button>
+          <button id="switchTrack">切轨（保留时间）</button>
+          <button id="switchSubtitle">切换字幕</button>
           <button id="disableSubtitle">关闭字幕</button>
-          <label for="extSubtitleFile">外挂字幕</label>
-          <input id="extSubtitleFile" type="file" accept=".vtt,.srt,.ass,.ssa,.txt" />
-          <button id="addExtSubtitle">添加并显示</button>
+          <button id="stopSession">停止当前 Session</button>
         </div>
-        <progress id="progress" max="1" value="0"></progress>
-        <video id="player" controls playsinline></video>
       </section>
 
       <section class="card">
-        <h2>FFmpeg 日志</h2>
-        <pre id="logOut">尚未执行</pre>
+        <video id="player" controls playsinline></video>
+        <div id="transcodeStatus" class="transcode-status" style="display:none">
+          <div class="transcode-bar">
+            <div class="transcode-fill" id="progressFill"></div>
+          </div>
+          <span class="transcode-text" id="progressText">转码中 0%</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>日志</h2>
+        <pre id="logOut">ready</pre>
       </section>
     </main>
-
-    <script type="module" src="/src/main.ts"></script>
+    <script type="module" src="/src/helper-demo.ts"></script>
   </body>
 </html>
