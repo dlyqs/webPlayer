@@ -44,6 +44,14 @@ npm start
 - `SESSION_TTL_MS` 默认 `1800000`（30 分钟）
 - `HELPER_FFMPEG_BIN` 默认 `ffmpeg`
 - `HELPER_FFPROBE_BIN` 默认 `ffprobe`
+- `STRICT_SYNC_SEEK` 默认 `1`
+  - `1`：严格音画同步优先。seek 到未缓冲区时等待主 worker 线性产出分片，不启用 on-demand worker。
+  - `0`：低等待优先。seek 到未缓冲区时允许启 on-demand worker（可能出现轻微时间线偏差）。
+- `SEEK_REPRIORITIZE_GAP` 默认 `12`（单位：segment，默认每段 2s）
+  - 当请求分段距离当前转码进度超过该阈值时，会把 active worker 的起点重排到 seek 位置并从那里向后线性转码。
+  - 例如默认值 `12` 约等于 24 秒，适合避免“seek 到 90% 还要等线性爬过去”。
+- `SEEK_REPRIORITIZE_COOLDOWN_MS` 默认 `800`
+  - 重排冷却时间，避免短时间内被连续分片请求触发频繁重启 worker。
 
 如果 `ffmpeg` 已安装但不在 PATH，可指定绝对路径：
 
@@ -58,4 +66,9 @@ npm start
 - 不会把原视频整文件读进内存，ffmpeg 直接读本地路径。
 - 音轨为 `EAC3/AC3/DTS/TrueHD/FLAC/PCM` 等时会自动转为 AAC；视频保持 copy。
 - 每个 session 输出目录在 `helper/tmp/<sessionId>/`。
-- 当前模式为严格 VOD：`start` 会等待完整 `ENDLIST`，播放时是非直播、可 seek、连续播放。
+- 播放列表是 VOD（含 `ENDLIST`），可 seek、连续播放。
+- 默认开启严格 seek 同步（`STRICT_SYNC_SEEK=1`），换取更稳定的音画对齐。
+- seek 采用“分区优先 + 空洞回填”策略：
+  - 近处播放按线性转码推进；
+  - 大跳转时把 active worker 重排到 seek 分区，优先保障快速恢复播放；
+  - 当前分区完成后自动回填未完成分区，直到整片就绪。

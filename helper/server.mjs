@@ -20,6 +20,19 @@ const FFPROBE_BIN = process.env.HELPER_FFPROBE_BIN || "ffprobe";
 const SEG_DURATION = 2; // target HLS segment length (seconds)
 const MAX_WORKERS = 4; // max concurrent FFmpeg workers per session
 const SEGMENT_WAIT_MS = 30_000; // max wait for a single segment (ms)
+// Strict sync mode: when seeking into unbuffered range, wait for the primary
+// linear worker instead of serving on-demand worker segments from another timeline.
+const STRICT_SYNC_SEEK = process.env.STRICT_SYNC_SEEK !== "0";
+// If requested segment is far away from current worker progress, reprioritize
+// by restarting the active linear worker from the requested segment.
+const SEEK_REPRIORITIZE_GAP = Math.max(
+  1,
+  Number.parseInt(process.env.SEEK_REPRIORITIZE_GAP || "12", 10) || 12
+);
+const SEEK_REPRIORITIZE_COOLDOWN_MS = Math.max(
+  0,
+  Number.parseInt(process.env.SEEK_REPRIORITIZE_COOLDOWN_MS || "800", 10) || 800
+);
 
 const sessions = new Map();
 
@@ -200,24 +213,30 @@ function generateVodPlaylist(session) {
 
 // ── worker (FFmpeg process) management ────────────────────
 
-function startWorker(session, startIdx, label) {
-  const wid = label || `od${startIdx}`;
+function startWorker(session, startIdx, label, endIdxExclusive = session.totalSegments) {
+  const wid = label || `w${startIdx}`;
   const seekSec = startIdx * SEG_DURATION;
   const m3u8Path = path.join(session.outDir, `worker_${wid}.m3u8`);
-  const initFile = wid === "primary" ? "init.mp4" : `init_${wid}.mp4`;
+  const initFile = "init.mp4";
 
   const args = [
     "-hide_banner", "-loglevel", "warning",
     "-progress", "pipe:2", "-nostats",
   ];
-  // On-demand workers: fast seek to the target position
+  args.push(
+    "-fflags", "+genpts",
+    "-i", session.inputPath,
+  );
+  // Accurate seek for better A/V alignment. This is slower than input-seek,
+  // but avoids timeline drift at segment boundaries after large seeks.
   if (startIdx > 0) {
     args.push("-ss", String(seekSec));
   }
+  if (Number.isFinite(endIdxExclusive) && endIdxExclusive > startIdx) {
+    const dur = (endIdxExclusive - startIdx) * SEG_DURATION;
+    args.push("-t", String(dur));
+  }
   args.push(
-    "-copyts",
-    "-fflags", "+genpts",
-    "-i", session.inputPath,
     "-map", "0:v:0",
     "-map", `0:${session.audioIndex}`,
     "-c:v", "copy",
@@ -242,7 +261,8 @@ function startWorker(session, startIdx, label) {
     id: wid,
     proc,
     startIdx,
-    currentIdx: startIdx,
+    endIdxExclusive,
+    currentIdx: Math.max(0, startIdx - 1),
     m3u8Path,
     exitCode: null,
     stderr: "",
@@ -266,22 +286,20 @@ function startWorker(session, startIdx, label) {
         if (ms > 0) sec = ms / 1_000_000;
       }
       if (sec > 0) {
-        // With -copyts, out_time is in the original file timeline
-        const estIdx = Math.floor(sec / SEG_DURATION);
-        if (estIdx > w.currentIdx) w.currentIdx = estIdx;
+        // out_time is relative to this worker's seek start.
+        const estIdx = Math.floor((sec + seekSec) / SEG_DURATION);
+        const bounded = Math.min(estIdx, endIdxExclusive - 1);
+        if (bounded > w.currentIdx) w.currentIdx = bounded;
       }
     }
   });
 
   proc.on("exit", (code) => {
     w.exitCode = code;
-    // If primary worker finished the entire file, session is fully ready
-    if (code === 0 && wid === "primary") {
-      session.ready = true;
-      session.progress = 1;
+    if (session.activeWorkerId === w.id) {
+      session.activeWorkerId = null;
     }
-    // Auto-kill on-demand workers that have caught up to primary's range
-    pruneWorkers(session);
+    maybeStartBackfillWorker(session);
   });
 
   session.workers.push(w);
@@ -297,37 +315,16 @@ function killWorker(w) {
 
 /** Kill on-demand workers whose range is now fully covered by existing segments. */
 function pruneWorkers(session) {
-  for (const w of session.workers) {
-    if (w.exitCode !== null || w.id === "primary") continue;
-    // If the segment at the worker's currentIdx already existed before this worker
-    // produced it, the worker has overlapped with another — safe to stop.
-    // Simple heuristic: check if 5 segments ahead all exist
-    let allAhead = true;
-    for (let i = 1; i <= 5; i++) {
-      const idx = w.currentIdx + i;
-      if (idx >= session.totalSegments) break;
-      if (!existsSync(segFilePath(session.outDir, idx))) {
-        allAhead = false;
-        break;
-      }
-    }
-    if (allAhead && w.currentIdx > w.startIdx + 10) {
-      killWorker(w);
-    }
-  }
+  // No-op in single-active-worker scheduling mode.
+  return session;
 }
 
 /** Find a running worker that will produce segIdx soon. */
 function findWorkerFor(session, segIdx) {
-  for (const w of session.workers) {
-    if (w.exitCode !== null) continue;
-    // This worker will produce segIdx if it's between startIdx and
-    // a reasonable distance ahead of currentIdx
-    if (segIdx >= w.startIdx && segIdx <= w.currentIdx + 60) {
-      return w;
-    }
-  }
-  return null;
+  const w = primaryWorker(session);
+  if (!w) return null;
+  if (segIdx < w.startIdx || segIdx >= w.endIdxExclusive) return null;
+  return w;
 }
 
 /** Wait for a file to appear on disk. */
@@ -340,6 +337,88 @@ async function waitForFile(filePath, timeoutMs) {
   return existsSync(filePath);
 }
 
+function primaryWorker(session) {
+  const id = session.activeWorkerId;
+  if (id) {
+    const current = session.workers.find((w) => w.id === id && w.exitCode === null);
+    if (current) return current;
+  }
+  const fallback = session.workers.find((w) => w.id === "primary" && w.exitCode === null);
+  return fallback || null;
+}
+
+function replaceActiveWorker(session, startIdx, endIdxExclusive) {
+  const current = primaryWorker(session);
+  if (
+    current &&
+    current.startIdx === startIdx &&
+    current.endIdxExclusive === endIdxExclusive &&
+    current.exitCode === null
+  ) {
+    return current;
+  }
+
+  if (current && current.exitCode === null) killWorker(current);
+  const wid = `active_${Date.now()}_${startIdx}`;
+  const next = startWorker(session, startIdx, wid, endIdxExclusive);
+  session.activeWorkerId = next.id;
+  session.lastReprioritizeAt = Date.now();
+  session.ready = false;
+  return next;
+}
+
+function canReprioritizeNow(session) {
+  return Date.now() - (session.lastReprioritizeAt || 0) >= SEEK_REPRIORITIZE_COOLDOWN_MS;
+}
+
+function segmentExists(session, idx) {
+  return existsSync(segFilePath(session.outDir, idx));
+}
+
+function findFirstMissingIdx(session, from = 0, to = session.totalSegments) {
+  for (let i = Math.max(0, from); i < Math.min(to, session.totalSegments); i++) {
+    if (!segmentExists(session, i)) return i;
+  }
+  return -1;
+}
+
+function findNextExistingIdx(session, from = 0) {
+  for (let i = Math.max(0, from); i < session.totalSegments; i++) {
+    if (segmentExists(session, i)) return i;
+  }
+  return -1;
+}
+
+function pickRangeForStart(session, startIdx) {
+  const nextExisting = findNextExistingIdx(session, startIdx + 1);
+  const endIdxExclusive = nextExisting === -1 ? session.totalSegments : nextExisting;
+  return {
+    startIdx,
+    endIdxExclusive: Math.max(startIdx + 1, endIdxExclusive),
+  };
+}
+
+function maybeStartBackfillWorker(session) {
+  if (primaryWorker(session)) return null;
+  const miss = findFirstMissingIdx(session, 0, session.totalSegments);
+  if (miss < 0) {
+    session.ready = true;
+    session.progress = 1;
+    return null;
+  }
+  const r = pickRangeForStart(session, miss);
+  return replaceActiveWorker(session, r.startIdx, r.endIdxExclusive);
+}
+
+function computeStrictWaitMs(session, segIdx) {
+  const p = primaryWorker(session);
+  if (!p) return SEGMENT_WAIT_MS;
+  // Rough ETA based on segment distance and configured segment duration.
+  const aheadSegs = Math.max(0, segIdx - p.currentIdx);
+  const etaMs = aheadSegs * SEG_DURATION * 1000;
+  return Math.max(SEGMENT_WAIT_MS, etaMs + 8_000);
+}
+
 /**
  * Ensure segIdx is available. Returns true if the segment file is ready.
  * May block while waiting for a worker to produce it, or may spawn
@@ -349,12 +428,45 @@ async function ensureSegment(session, segIdx) {
   const sp = segFilePath(session.outDir, segIdx);
   if (existsSync(sp)) return true;
 
+  let p = primaryWorker(session);
+  if (!p || p.exitCode !== null) {
+    const r = pickRangeForStart(session, segIdx);
+    p = replaceActiveWorker(session, r.startIdx, r.endIdxExclusive);
+  }
+
+  // Adaptive reprioritization: keep linear behavior for near-future requests,
+  // jump worker start for far seeks.
+  const inCurrentRange = segIdx >= p.startIdx && segIdx < p.endIdxExclusive;
+  const farAhead =
+    segIdx > p.currentIdx + SEEK_REPRIORITIZE_GAP &&
+    segIdx > p.startIdx + SEEK_REPRIORITIZE_GAP * 2;
+  if (!inCurrentRange || (farAhead && canReprioritizeNow(session))) {
+    const r = pickRangeForStart(session, segIdx);
+    p = replaceActiveWorker(session, r.startIdx, r.endIdxExclusive);
+  }
+
+  if (STRICT_SYNC_SEEK) {
+    const ok = await waitForFile(sp, computeStrictWaitMs(session, segIdx));
+    if (ok) {
+      const miss = findFirstMissingIdx(session);
+      if (miss < 0) {
+        session.ready = true;
+        session.progress = 1;
+      }
+    }
+    return ok;
+  }
+
   // Is any active worker going to produce this soon?
   let w = findWorkerFor(session, segIdx);
 
   if (!w) {
     // Need an on-demand worker for this range
-    const active = session.workers.filter((x) => x.exitCode === null && x.id !== "primary");
+    const active = session.workers.filter((x) => {
+      if (x.exitCode !== null) return false;
+      if (session.activeWorkerId) return x.id !== session.activeWorkerId;
+      return x.id !== "primary";
+    });
     if (active.length >= MAX_WORKERS - 1) {
       // Evict the farthest on-demand worker
       active.sort(
@@ -408,6 +520,8 @@ async function startSession(inputPath, audioIndex) {
     durationSec,
     totalSegments,
     workers: [],
+    activeWorkerId: null,
+    lastReprioritizeAt: 0,
     ready: false,
     progress: 0,
   };
@@ -415,7 +529,8 @@ async function startSession(inputPath, audioIndex) {
   sessions.set(sessionId, session);
 
   // Primary worker — transcodes linearly from the beginning
-  startWorker(session, 0, "primary");
+  const w = startWorker(session, 0, "primary");
+  session.activeWorkerId = w.id;
 
   return {
     sessionId,
@@ -429,11 +544,17 @@ async function startSession(inputPath, audioIndex) {
 
 /** Compute progress snapshot for status API. */
 function sessionProgress(s) {
-  // Use primary worker's currentIdx as main progress indicator
-  const primary = s.workers.find((w) => w.id === "primary");
-  const primaryIdx = primary ? primary.currentIdx : 0;
-  const processedSec = Math.min(primaryIdx * SEG_DURATION, s.durationSec);
-  const progress = s.ready ? 1 : s.totalSegments > 0 ? Math.min(0.999, primaryIdx / s.totalSegments) : 0;
+  let readyCount = 0;
+  for (let i = 0; i < s.totalSegments; i++) {
+    if (segmentExists(s, i)) readyCount++;
+  }
+  if (readyCount >= s.totalSegments) {
+    s.ready = true;
+    s.progress = 1;
+  }
+  const coveredSec = Math.min(readyCount * SEG_DURATION, s.durationSec);
+  const progress = s.ready ? 1 : s.totalSegments > 0 ? Math.min(0.999, readyCount / s.totalSegments) : 0;
+  const processedSec = coveredSec;
   return { processedSec, progress };
 }
 
