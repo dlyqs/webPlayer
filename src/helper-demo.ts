@@ -9,16 +9,28 @@ type AudioTrack = {
   dispositionDefault: number;
 };
 
+type SubtitleTrack = {
+  index: number;
+  codec: string;
+  lang: string;
+  title: string;
+  dispositionDefault: number;
+  supported?: boolean;
+  url?: string;
+};
+
 type ProbeResult = {
   video: Array<{ index: number; codec: string } & Record<string, unknown>>;
   audio: AudioTrack[];
-  subtitle: Array<Record<string, unknown>>;
+  subtitle: SubtitleTrack[];
 };
 
 type StartResult = {
   sessionId: string;
   hlsUrl: string;
   selectedAudio: AudioTrack;
+  subtitles: SubtitleTrack[];
+  selectedSubtitle: SubtitleTrack | null;
   transcodeAudio: boolean;
   durationSec: number;
   totalSegments: number;
@@ -49,20 +61,27 @@ const pickFileBtn = document.querySelector<HTMLButtonElement>("#pickFile")!;
 const probeBtn = document.querySelector<HTMLButtonElement>("#probe")!;
 const startPlayBtn = document.querySelector<HTMLButtonElement>("#startPlay")!;
 const switchTrackBtn = document.querySelector<HTMLButtonElement>("#switchTrack")!;
+const switchSubtitleBtn = document.querySelector<HTMLButtonElement>("#switchSubtitle")!;
+const disableSubtitleBtn = document.querySelector<HTMLButtonElement>("#disableSubtitle")!;
 const stopSessionBtn = document.querySelector<HTMLButtonElement>("#stopSession")!;
 const trackOut = document.querySelector<HTMLPreElement>("#trackOut")!;
 const trackSelect = document.querySelector<HTMLSelectElement>("#trackSelect")!;
+const subtitleSelect = document.querySelector<HTMLSelectElement>("#subtitleSelect")!;
 const player = document.querySelector<HTMLVideoElement>("#player")!;
 const logOut = document.querySelector<HTMLPreElement>("#logOut")!;
 
 const transcodeStatusEl = document.querySelector<HTMLDivElement>("#transcodeStatus")!;
 const progressFillEl = document.querySelector<HTMLDivElement>("#progressFill")!;
 const progressTextEl = document.querySelector<HTMLSpanElement>("#progressText")!;
+player.crossOrigin = "anonymous";
 
 let audioTracks: AudioTrack[] = [];
+let subtitleTracks: SubtitleTrack[] = [];
 let currentSessionId: string | null = null;
 let hls: Hls | null = null;
 let transcodeMonitorTimer: ReturnType<typeof setInterval> | null = null;
+let activeSubtitleTrackEl: HTMLTrackElement | null = null;
+let selectedSubtitleIndex: number | null = null;
 
 function helperBase(): string {
   return helperBaseInput.value.trim().replace(/\/$/, "");
@@ -110,6 +129,101 @@ function destroyHls(): void {
     hls.destroy();
     hls = null;
   }
+}
+
+function clearActiveSubtitleTrack(): void {
+  for (let i = 0; i < player.textTracks.length; i++) {
+    player.textTracks[i].mode = "disabled";
+  }
+  if (activeSubtitleTrackEl) {
+    activeSubtitleTrackEl.remove();
+    activeSubtitleTrackEl = null;
+  }
+}
+
+function applySubtitleList(tracks: SubtitleTrack[]): void {
+  subtitleTracks = tracks;
+  const options: string[] = ['<option value="">无字幕</option>'];
+  for (const s of tracks) {
+    const title = s.title ? ` / ${s.title}` : "";
+    const defaultTag = s.dispositionDefault ? " [default]" : "";
+    const supported = s.supported !== false;
+    const disabled = supported ? "" : " disabled";
+    const note = supported ? "" : " (暂不支持)";
+    options.push(
+      `<option value="${s.index}"${disabled}>${s.index} | ${s.codec} | ${s.lang}${title}${defaultTag}${note}</option>`
+    );
+  }
+  subtitleSelect.innerHTML = options.join("");
+  if (selectedSubtitleIndex !== null && tracks.some((s) => s.index === selectedSubtitleIndex && s.supported !== false)) {
+    subtitleSelect.value = String(selectedSubtitleIndex);
+    return;
+  }
+  const def = tracks.find((s) => s.dispositionDefault && s.supported !== false) || tracks.find((s) => s.supported !== false);
+  if (def) {
+    selectedSubtitleIndex = def.index;
+    subtitleSelect.value = String(def.index);
+  } else {
+    selectedSubtitleIndex = null;
+    subtitleSelect.value = "";
+  }
+}
+
+function findSubtitleByIndex(index: number): SubtitleTrack | undefined {
+  return subtitleTracks.find((s) => s.index === index);
+}
+
+function setSubtitleMode(index: number | null): void {
+  if (index === null) {
+    selectedSubtitleIndex = null;
+    subtitleSelect.value = "";
+    clearActiveSubtitleTrack();
+    appendLog("subtitle off");
+    return;
+  }
+  const track = findSubtitleByIndex(index);
+  if (!track) {
+    appendLog(`subtitle not found: ${index}`);
+    return;
+  }
+  if (track.supported === false || !track.url) {
+    if (!track.url) {
+      appendLog("请先启动播放会话后再切换字幕");
+      return;
+    }
+    appendLog(`subtitle not supported: s:${index} codec=${track.codec}`);
+    return;
+  }
+  selectedSubtitleIndex = index;
+  subtitleSelect.value = String(index);
+  clearActiveSubtitleTrack();
+  const subtitleUrl = track.url;
+
+  const el = document.createElement("track");
+  el.kind = "subtitles";
+  el.label = `${track.lang}${track.title ? ` / ${track.title}` : ""}`;
+  el.srclang = track.lang || "und";
+  el.src = subtitleUrl;
+  el.default = false;
+  el.addEventListener("load", () => {
+    el.track.mode = "showing";
+    appendLog(`subtitle cues loaded: ${el.track.cues?.length ?? 0}`);
+  });
+  el.addEventListener("error", () => {
+    appendLog(`subtitle load failed: ${subtitleUrl}`);
+    void fetch(subtitleUrl, { cache: "no-store" })
+      .then(async (r) => {
+        const body = await r.text();
+        appendLog(`subtitle error detail: HTTP ${r.status} ${body.slice(0, 180)}`);
+      })
+      .catch((e) => {
+        appendLog(`subtitle error detail fetch failed: ${String(e)}`);
+      });
+  });
+  player.appendChild(el);
+  activeSubtitleTrackEl = el;
+  el.track.mode = "showing";
+  appendLog(`subtitle on: s:${track.index} ${track.codec}/${track.lang}`);
 }
 
 function playHls(url: string): void {
@@ -173,6 +287,7 @@ async function stopSession(): Promise<void> {
     transcodeMonitorTimer = null;
   }
   showTranscodeProgress(false);
+  clearActiveSubtitleTrack();
 
   if (!currentSessionId) return;
   const id = currentSessionId;
@@ -194,6 +309,7 @@ async function probe(): Promise<void> {
   const url = `${helperBase()}/api/probe?path=${encodeURIComponent(p)}`;
   const data = await requestJson<ProbeResult>(url);
   audioTracks = data.audio || [];
+  subtitleTracks = data.subtitle || [];
 
   trackOut.textContent = JSON.stringify(data, null, 2);
   trackSelect.innerHTML = audioTracks
@@ -206,8 +322,9 @@ async function probe(): Promise<void> {
 
   const defaultAudio = audioTracks.find((x) => x.dispositionDefault) || audioTracks[0];
   if (defaultAudio) trackSelect.value = String(defaultAudio.index);
+  applySubtitleList(subtitleTracks);
 
-  appendLog(`probe ok: audio=${audioTracks.length}`);
+  appendLog(`probe ok: audio=${audioTracks.length}, subtitle=${subtitleTracks.length}`);
   const vCodec = String(data.video?.[0]?.codec || "").toLowerCase();
   if (vCodec === "hevc" || vCodec === "h265") {
     appendLog("warning: video codec HEVC may fail on hls.js/MSE in Chrome/Edge");
@@ -220,6 +337,7 @@ async function startAndPlay(keepTime: boolean): Promise<void> {
   const p = ensurePath();
   const oldTime = keepTime ? player.currentTime : 0;
   const selected = Number(trackSelect.value || "0");
+  const subtitleIndex = selectedSubtitleIndex;
 
   await stopSession();
   appendLog("正在启动转码...");
@@ -227,10 +345,11 @@ async function startAndPlay(keepTime: boolean): Promise<void> {
   const result = await requestJson<StartResult>(`${helperBase()}/api/session/start`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ path: p, audioIndex: selected }),
+    body: JSON.stringify({ path: p, audioIndex: selected, subtitleIndex }),
   });
 
   currentSessionId = result.sessionId;
+  applySubtitleList(result.subtitles || []);
   appendLog(
     `session: ${result.sessionId} | audio=${result.selectedAudio.index} ` +
     `| transcode=${result.transcodeAudio} | ${Math.floor(result.durationSec)}s ` +
@@ -262,6 +381,14 @@ async function startAndPlay(keepTime: boolean): Promise<void> {
       player.removeEventListener("loadedmetadata", seek);
     };
     player.addEventListener("loadedmetadata", seek);
+  }
+
+  if (result.selectedSubtitle?.index !== undefined && result.selectedSubtitle.index !== null) {
+    setSubtitleMode(result.selectedSubtitle.index);
+  } else if (selectedSubtitleIndex !== null) {
+    setSubtitleMode(selectedSubtitleIndex);
+  } else {
+    clearActiveSubtitleTrack();
   }
 
   // Background: monitor transcode progress until fully done
@@ -345,6 +472,23 @@ switchTrackBtn.addEventListener("click", () => {
     appendLog(`switch track error: ${msg}`);
     alert(msg);
   });
+});
+
+subtitleSelect.addEventListener("change", () => {
+  const raw = subtitleSelect.value;
+  selectedSubtitleIndex = raw ? Number(raw) : null;
+});
+
+switchSubtitleBtn.addEventListener("click", () => {
+  if (!currentSessionId) {
+    appendLog("请先启动播放会话");
+    return;
+  }
+  setSubtitleMode(selectedSubtitleIndex);
+});
+
+disableSubtitleBtn.addEventListener("click", () => {
+  setSubtitleMode(null);
 });
 
 stopSessionBtn.addEventListener("click", () => {

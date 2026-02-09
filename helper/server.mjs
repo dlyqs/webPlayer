@@ -1,7 +1,7 @@
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { createReadStream, existsSync, readFileSync } from "node:fs";
-import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -128,6 +128,138 @@ function pickAudioStream(audioTracks, requested) {
     if (hit) return hit;
   }
   return audioTracks.find((t) => t.dispositionDefault === 1) || audioTracks[0] || null;
+}
+
+function subtitleFileName(index) {
+  return `sub_${index}.vtt`;
+}
+
+function subtitleFilePath(outDir, index) {
+  return path.join(outDir, subtitleFileName(index));
+}
+
+function subtitleCodecSupported(codec) {
+  const c = String(codec || "").toLowerCase();
+  if (!c) return true;
+  // Image-based subtitles are not exported in this demo route.
+  if (/pgs|hdmv|dvd_subtitle|xsub|dvb_subtitle|vobsub/.test(c)) return false;
+  // For everything else, try export first; ffmpeg failure will be returned to client.
+  return true;
+}
+
+function pickSubtitleStream(subtitleTracks, requested) {
+  if (!Array.isArray(subtitleTracks) || !subtitleTracks.length) return null;
+  if (requested === null) return null;
+  if (Number.isInteger(requested)) {
+    const hit = subtitleTracks.find((t) => t.index === requested);
+    if (hit) return hit;
+  }
+  return subtitleTracks.find((t) => t.dispositionDefault === 1) || subtitleTracks[0] || null;
+}
+
+function runFfmpeg(args, label) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(FFMPEG_BIN, args);
+    let err = "";
+    p.stderr.on("data", (d) => {
+      err += d.toString();
+      if (err.length > 8000) err = err.slice(-8000);
+    });
+    p.on("error", (e) => reject(new Error(`${label} spawn error: ${e.message}`)));
+    p.on("close", (code) => {
+      if (code !== 0) {
+        reject(new Error(err.trim() || `${label} exit ${code}`));
+        return;
+      }
+      resolve();
+    });
+  });
+}
+
+function srtToVtt(srtText) {
+  const body = srtText
+    .replace(/\r+/g, "")
+    .replace(/^\s+|\s+$/g, "")
+    .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
+  return `WEBVTT\n\n${body}\n`;
+}
+
+async function transcodeSubtitleToVtt(inputPath, outPath, subtitleIndex) {
+  const directArgs = [
+    "-hide_banner", "-loglevel", "warning", "-y",
+    "-i", inputPath,
+    "-map", `0:${subtitleIndex}`,
+    "-c:s", "webvtt",
+    "-f", "webvtt",
+    outPath,
+  ];
+  try {
+    await runFfmpeg(directArgs, "subtitle ffmpeg");
+    return;
+  } catch {
+    const srtPath = `${outPath}.tmp.srt`;
+    const fallbackArgs = [
+      "-hide_banner", "-loglevel", "warning", "-y",
+      "-i", inputPath,
+      "-map", `0:${subtitleIndex}`,
+      "-c:s", "copy",
+      "-f", "srt",
+      srtPath,
+    ];
+    try {
+      await runFfmpeg(fallbackArgs, "subtitle fallback ffmpeg");
+      const srt = await readFile(srtPath, "utf8");
+      await writeFile(outPath, srtToVtt(srt), "utf8");
+    } finally {
+      await rm(srtPath, { force: true }).catch(() => {});
+    }
+  }
+}
+
+async function ensureSubtitle(session, subtitleIndex) {
+  const track = session.subtitleByIndex.get(subtitleIndex);
+  if (!track) return { ok: false, error: "subtitle stream not found in this session" };
+  if (!subtitleCodecSupported(track.codec)) {
+    return { ok: false, error: `subtitle codec not supported: ${track.codec}` };
+  }
+
+  const outPath = subtitleFilePath(session.outDir, subtitleIndex);
+  if (existsSync(outPath)) return { ok: true, path: outPath };
+
+  const running = session.subtitleTasks.get(subtitleIndex);
+  if (running) return running;
+
+  const task = transcodeSubtitleToVtt(session.inputPath, outPath, subtitleIndex)
+    .then(() => ({ ok: true, path: outPath }))
+    .catch((e) => {
+      rm(outPath, { force: true }).catch(() => {});
+      return { ok: false, error: String(e.message || e) };
+    })
+    .finally(() => {
+      session.subtitleTasks.delete(subtitleIndex);
+    });
+  session.subtitleTasks.set(subtitleIndex, task);
+  return task;
+}
+
+async function prewarmSubtitles(session) {
+  const supported = session.subtitles.filter((s) => subtitleCodecSupported(s.codec));
+  if (!supported.length) return;
+  const selectedIdx = session.selectedSubtitleIndex;
+  supported.sort((a, b) => {
+    if (a.index === selectedIdx) return -1;
+    if (b.index === selectedIdx) return 1;
+    return a.index - b.index;
+  });
+  for (const sub of supported) {
+    if (!sessions.has(session.id)) break;
+    const out = await ensureSubtitle(session, sub.index);
+    if (!out.ok) {
+      console.warn(
+        `subtitle prewarm failed session=${session.id} s:${sub.index} ${out.error || "unknown"}`
+      );
+    }
+  }
 }
 
 // ── segment helpers ───────────────────────────────────────
@@ -490,7 +622,7 @@ function stopSession(sessionId) {
   rm(s.outDir, { recursive: true, force: true }).catch(() => {});
 }
 
-async function startSession(inputPath, audioIndex) {
+async function startSession(inputPath, audioIndex, subtitleIndex) {
   const probeRaw = await runProbe(inputPath);
   const probe = mapProbeResult(probeRaw);
   const durationSec = Number(probeRaw?.format?.duration || 0) || 0;
@@ -500,6 +632,7 @@ async function startSession(inputPath, audioIndex) {
 
   const audio = pickAudioStream(probe.audio, audioIndex);
   if (!audio) throw new Error("audio track not found");
+  const selectedSubtitle = pickSubtitleStream(probe.subtitle, subtitleIndex);
 
   const transcodeAudio = UNSAFE_AUDIO_CODECS.has((audio.codec || "").toLowerCase());
   const sessionId = crypto.randomUUID();
@@ -516,6 +649,10 @@ async function startSession(inputPath, audioIndex) {
     lastAccessAt: Date.now(),
     audioIndex: audio.index,
     audioCodec: audio.codec,
+    subtitles: probe.subtitle,
+    subtitleByIndex: new Map(probe.subtitle.map((s) => [s.index, s])),
+    subtitleTasks: new Map(),
+    selectedSubtitleIndex: selectedSubtitle?.index ?? null,
     transcodeAudio,
     durationSec,
     totalSegments,
@@ -531,11 +668,22 @@ async function startSession(inputPath, audioIndex) {
   // Primary worker — transcodes linearly from the beginning
   const w = startWorker(session, 0, "primary");
   session.activeWorkerId = w.id;
+  void prewarmSubtitles(session).catch(() => {});
+
+  const subtitles = probe.subtitle.map((s) => ({
+    ...s,
+    supported: subtitleCodecSupported(s.codec),
+    url: `http://${HOST}:${PORT}/hls/${sessionId}/${subtitleFileName(s.index)}`,
+  }));
 
   return {
     sessionId,
     hlsUrl: `http://${HOST}:${PORT}/hls/${sessionId}/index.m3u8`,
     selectedAudio: audio,
+    subtitles,
+    selectedSubtitle: selectedSubtitle
+      ? subtitles.find((s) => s.index === selectedSubtitle.index) ?? null
+      : null,
     transcodeAudio,
     durationSec,
     totalSegments,
@@ -726,9 +874,16 @@ async function handleApi(req, res, url) {
       const body = JSON.parse((await readBody(req)) || "{}");
       const p = String(body.path || "").trim();
       const audioIndex = Number.isInteger(body.audioIndex) ? body.audioIndex : undefined;
+      const subtitleIndexRaw = body.subtitleIndex;
+      const subtitleIndex =
+        subtitleIndexRaw === null
+          ? null
+          : Number.isInteger(subtitleIndexRaw)
+            ? subtitleIndexRaw
+            : undefined;
       if (!p) return sendJson(res, 400, { error: "path is required" });
       if (!existsSync(p)) return sendJson(res, 404, { error: "file not found" });
-      const s = await startSession(p, audioIndex);
+      const s = await startSession(p, audioIndex, subtitleIndex);
       sendJson(res, 200, s);
     } catch (e) { sendJson(res, 500, { error: String(e.message || e) }); }
     return;
@@ -797,6 +952,21 @@ async function handleApi(req, res, url) {
         "Access-Control-Allow-Origin": CORS_ORIGIN,
       });
       createReadStream(sp).pipe(res);
+      return;
+    }
+
+    const subMatch = fileName.match(/^sub_(\d+)\.vtt$/);
+    if (subMatch) {
+      const subIdx = parseInt(subMatch[1], 10);
+      const out = await ensureSubtitle(session, subIdx);
+      if (!out.ok || !out.path) return sendJson(res, 404, { error: out.error || "subtitle not available" });
+      if (!existsSync(out.path)) return sendJson(res, 404, { error: "subtitle file not found" });
+      res.writeHead(200, {
+        "Content-Type": "text/vtt; charset=utf-8",
+        "Cache-Control": "public, max-age=86400",
+        "Access-Control-Allow-Origin": CORS_ORIGIN,
+      });
+      createReadStream(out.path).pipe(res);
       return;
     }
 

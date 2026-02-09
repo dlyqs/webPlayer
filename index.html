@@ -21,7 +21,7 @@
       </section>
 
       <section class="card">
-        <h2>音轨列表（MediaInfo）</h2>
+        <h2>轨道列表（MediaInfo）</h2>
         <pre id="trackOut">尚未解析</pre>
       </section>
 
@@ -36,6 +36,15 @@
           <input id="aacFallback" type="checkbox" checked />
           <button id="remuxPlay">Remux 并播放</button>
           <button id="switchTrack">切轨（保留时间）</button>
+        </div>
+        <div class="row wrap">
+          <label for="subtitleSelect">内封字幕</label>
+          <select id="subtitleSelect"></select>
+          <button id="loadSubtitle">加载并显示字幕</button>
+          <button id="disableSubtitle">关闭字幕</button>
+          <label for="extSubtitleFile">外挂字幕</label>
+          <input id="extSubtitleFile" type="file" accept=".vtt,.srt,.ass,.ssa,.txt" />
+          <button id="addExtSubtitle">添加并显示</button>
         </div>
         <progress id="progress" max="1" value="0"></progress>
         <video id="player" controls playsinline></video>
