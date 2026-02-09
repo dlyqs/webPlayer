@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MKV Multi Audio Demo</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main>
+      <h1>MKV 多音轨浏览器 Demo</h1>
+      <p>Demo 1: 读取音轨；Demo 2: 选音轨 remux 到 MP4 并播放；Demo 2.5: 切轨后恢复进度。</p>
+
+      <section class="card">
+        <label for="file">选择本地 MKV</label>
+        <input id="file" type="file" accept=".mkv,video/*" />
+        <div class="row">
+          <button id="analyze">Demo 1: 读取音轨</button>
+          <button id="loadFfmpeg">预加载 FFmpeg</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>音轨列表（MediaInfo）</h2>
+        <pre id="trackOut">尚未解析</pre>
+      </section>
+
+      <section class="card">
+        <h2>Demo 2 / 2.5</h2>
+        <div class="row wrap">
+          <label for="trackSelect">选择音轨</label>
+          <select id="trackSelect"></select>
+          <label for="clipSeconds">截取秒数(0=全片)</label>
+          <input id="clipSeconds" type="number" min="0" step="10" value="120" />
+          <label for="aacFallback">不兼容音轨转 AAC</label>
+          <input id="aacFallback" type="checkbox" checked />
+          <button id="remuxPlay">Remux 并播放</button>
+          <button id="switchTrack">切轨（保留时间）</button>
+        </div>
+        <progress id="progress" max="1" value="0"></progress>
+        <video id="player" controls playsinline></video>
+      </section>
+
+      <section class="card">
+        <h2>FFmpeg 日志</h2>
+        <pre id="logOut">尚未执行</pre>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

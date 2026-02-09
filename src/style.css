@@ -1,0 +1,128 @@
+:root {
+  font-family: "SF Pro Text", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  color: #18212f;
+  background: linear-gradient(120deg, #f5f7fb 0%, #e6edf8 100%);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 24px;
+}
+
+h1 {
+  margin: 0 0 8px;
+}
+
+h2 {
+  margin: 0 0 12px;
+  font-size: 1.1rem;
+}
+
+.card {
+  background: #ffffffcc;
+  border: 1px solid #ccd5e4;
+  border-radius: 14px;
+  padding: 16px;
+  margin: 16px 0;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.wrap {
+  flex-wrap: wrap;
+}
+
+button,
+select,
+input {
+  font: inherit;
+}
+
+button {
+  border: 1px solid #3b6cb7;
+  background: #3b6cb7;
+  color: white;
+  border-radius: 8px;
+  padding: 7px 12px;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+select,
+input[type="file"] {
+  border: 1px solid #b8c4da;
+  border-radius: 8px;
+  padding: 6px;
+  background: white;
+}
+
+pre {
+  max-height: 250px;
+  overflow: auto;
+  background: #0f1724;
+  color: #d8e3f5;
+  border-radius: 10px;
+  padding: 10px;
+  font-size: 0.86rem;
+}
+
+video {
+  margin-top: 12px;
+  width: 100%;
+  border-radius: 10px;
+  background: black;
+}
+
+progress {
+  width: 100%;
+  margin-top: 8px;
+}
+
+.transcode-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  padding: 8px 0;
+}
+
+.transcode-bar {
+  flex: 1;
+  height: 8px;
+  background: #e0e6ef;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.transcode-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #3b6cb7 0%, #5b9cef 100%);
+  border-radius: 4px;
+  transition: width 0.5s ease;
+}
+
+.transcode-text {
+  font-size: 0.82rem;
+  color: #5a6a82;
+  white-space: nowrap;
+  min-width: 180px;
+}

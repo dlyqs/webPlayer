@@ -1,0 +1,731 @@
+import http from "node:http";
+import { spawn } from "node:child_process";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
+import crypto from "node:crypto";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.HELPER_PORT || 8848);
+const HOST = process.env.HELPER_HOST || "127.0.0.1";
+const CORS_ORIGIN = process.env.HELPER_CORS_ORIGIN || "*";
+const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 30 * 60 * 1000);
+const TMP_ROOT = path.join(__dirname, "tmp");
+const FFMPEG_BIN = process.env.HELPER_FFMPEG_BIN || "ffmpeg";
+const FFPROBE_BIN = process.env.HELPER_FFPROBE_BIN || "ffprobe";
+
+// ── tunables ──────────────────────────────────────────────
+const SEG_DURATION = 2; // target HLS segment length (seconds)
+const MAX_WORKERS = 4; // max concurrent FFmpeg workers per session
+const SEGMENT_WAIT_MS = 30_000; // max wait for a single segment (ms)
+
+const sessions = new Map();
+
+const UNSAFE_AUDIO_CODECS = new Set([
+  "eac3", "ac3", "dts", "truehd", "flac",
+  "pcm_s16le", "pcm_s24le", "pcm_s32le",
+]);
+
+// ── low-level helpers ─────────────────────────────────────
+
+function sendJson(res, code, payload) {
+  res.writeHead(code, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Access-Control-Allow-Origin": CORS_ORIGIN,
+    "Access-Control-Allow-Headers": "content-type",
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function sendText(res, code, text, contentType = "text/plain; charset=utf-8") {
+  res.writeHead(code, {
+    "Content-Type": contentType,
+    "Access-Control-Allow-Origin": CORS_ORIGIN,
+    "Access-Control-Allow-Headers": "content-type",
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+  });
+  res.end(text);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = "";
+    req.on("data", (chunk) => {
+      data += chunk;
+      if (data.length > 1024 * 1024) reject(new Error("body too large"));
+    });
+    req.on("end", () => resolve(data));
+    req.on("error", reject);
+  });
+}
+
+// ── ffprobe / mapping ─────────────────────────────────────
+
+function runProbe(filePath) {
+  return new Promise((resolve, reject) => {
+    const args = ["-v", "error", "-show_streams", "-show_format", "-print_format", "json", filePath];
+    const p = spawn(FFPROBE_BIN, args);
+    let out = "";
+    let err = "";
+    p.stdout.on("data", (d) => (out += d.toString()));
+    p.stderr.on("data", (d) => (err += d.toString()));
+    p.on("close", (code) => {
+      if (code !== 0) return reject(new Error(err || `ffprobe exit ${code}`));
+      try { resolve(JSON.parse(out)); }
+      catch (e) { reject(new Error(`invalid ffprobe json: ${e}`)); }
+    });
+    p.on("error", (e) => reject(new Error(`ffprobe spawn error: ${e.message}`)));
+  });
+}
+
+function mapProbeResult(json) {
+  const streams = Array.isArray(json.streams) ? json.streams : [];
+  const video = [];
+  const audio = [];
+  const subtitle = [];
+  for (const s of streams) {
+    const item = {
+      index: s.index,
+      codec: s.codec_name || "unknown",
+      lang: s.tags?.language || "und",
+      title: s.tags?.title || "",
+      channels: s.channels || 0,
+      dispositionDefault: s.disposition?.default || 0,
+    };
+    if (s.codec_type === "video") video.push(item);
+    if (s.codec_type === "audio") audio.push(item);
+    if (s.codec_type === "subtitle") subtitle.push(item);
+  }
+  return { video, audio, subtitle };
+}
+
+function toSecFromFfmpegTime(v) {
+  if (!v || typeof v !== "string") return 0;
+  const m = v.trim().match(/^(\d+):(\d+):(\d+(?:\.\d+)?)$/);
+  if (!m) return 0;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+}
+
+function pickAudioStream(audioTracks, requested) {
+  if (Number.isInteger(requested)) {
+    const hit = audioTracks.find((t) => t.index === requested);
+    if (hit) return hit;
+  }
+  return audioTracks.find((t) => t.dispositionDefault === 1) || audioTracks[0] || null;
+}
+
+// ── segment helpers ───────────────────────────────────────
+
+function segFile(idx) {
+  return `seg${String(idx).padStart(5, "0")}.m4s`;
+}
+
+function segFilePath(outDir, idx) {
+  return path.join(outDir, segFile(idx));
+}
+
+/** Parse an FFmpeg-generated worker m3u8 → [{idx, dur}] */
+function parseWorkerM3u8(content) {
+  const entries = [];
+  const lines = content.split("\n");
+  let dur = SEG_DURATION;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line.startsWith("#EXTINF:")) {
+      dur = parseFloat(line.slice(8)) || SEG_DURATION;
+    } else if (line.endsWith(".m4s") && !line.startsWith("#")) {
+      const m = line.match(/seg(\d+)\.m4s/);
+      if (m) entries.push({ idx: parseInt(m[1], 10), dur });
+      dur = SEG_DURATION;
+    }
+  }
+  return entries;
+}
+
+/**
+ * Build a complete VOD m3u8 with known total duration.
+ * – Uses actual durations from worker m3u8 files where available.
+ * – Estimates remaining segment durations so total ≈ durationSec.
+ */
+function generateVodPlaylist(session) {
+  // Collect actual durations from all worker playlists
+  const actualDurs = new Map();
+  for (const w of session.workers) {
+    if (!existsSync(w.m3u8Path)) continue;
+    try {
+      for (const e of parseWorkerM3u8(readFileSync(w.m3u8Path, "utf8"))) {
+        if (!actualDurs.has(e.idx)) actualDurs.set(e.idx, e.dur);
+      }
+    } catch {}
+  }
+
+  let actualSum = 0;
+  let estCount = 0;
+  const durs = new Array(session.totalSegments);
+  for (let i = 0; i < session.totalSegments; i++) {
+    if (actualDurs.has(i)) {
+      durs[i] = actualDurs.get(i);
+      actualSum += durs[i];
+    } else {
+      durs[i] = null;
+      estCount++;
+    }
+  }
+
+  // Distribute remaining duration evenly across unresolved segments
+  const remaining = Math.max(0, session.durationSec - actualSum);
+  const estPer = estCount > 0 ? remaining / estCount : SEG_DURATION;
+  for (let i = 0; i < durs.length; i++) {
+    if (durs[i] === null) durs[i] = Math.max(0.1, estPer);
+  }
+
+  const maxDur = Math.ceil(Math.max(...durs, SEG_DURATION));
+  const lines = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    `#EXT-X-TARGETDURATION:${maxDur}`,
+    "#EXT-X-MEDIA-SEQUENCE:0",
+    `#EXT-X-MAP:URI="init.mp4"`,
+  ];
+  for (let i = 0; i < session.totalSegments; i++) {
+    lines.push(`#EXTINF:${durs[i].toFixed(6)},`);
+    lines.push(segFile(i));
+  }
+  lines.push("#EXT-X-ENDLIST");
+  return lines.join("\n") + "\n";
+}
+
+// ── worker (FFmpeg process) management ────────────────────
+
+function startWorker(session, startIdx, label) {
+  const wid = label || `od${startIdx}`;
+  const seekSec = startIdx * SEG_DURATION;
+  const m3u8Path = path.join(session.outDir, `worker_${wid}.m3u8`);
+  const initFile = wid === "primary" ? "init.mp4" : `init_${wid}.mp4`;
+
+  const args = [
+    "-hide_banner", "-loglevel", "warning",
+    "-progress", "pipe:2", "-nostats",
+  ];
+  // On-demand workers: fast seek to the target position
+  if (startIdx > 0) {
+    args.push("-ss", String(seekSec));
+  }
+  args.push(
+    "-copyts",
+    "-fflags", "+genpts",
+    "-i", session.inputPath,
+    "-map", "0:v:0",
+    "-map", `0:${session.audioIndex}`,
+    "-c:v", "copy",
+    ...(session.transcodeAudio
+      ? ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+      : ["-c:a", "copy"]),
+    "-avoid_negative_ts", "make_zero",
+    "-f", "hls",
+    "-hls_time", String(SEG_DURATION),
+    "-hls_list_size", "0",
+    "-hls_segment_type", "fmp4",
+    "-hls_fmp4_init_filename", initFile,
+    "-hls_flags", "independent_segments+temp_file",
+    "-start_number", String(startIdx),
+    "-hls_segment_filename", path.join(session.outDir, "seg%05d.m4s"),
+    m3u8Path,
+  );
+
+  const proc = spawn(FFMPEG_BIN, args, { stdio: ["ignore", "ignore", "pipe"] });
+
+  const w = {
+    id: wid,
+    proc,
+    startIdx,
+    currentIdx: startIdx,
+    m3u8Path,
+    exitCode: null,
+    stderr: "",
+  };
+
+  let buf = "";
+  proc.stderr.on("data", (d) => {
+    const chunk = d.toString();
+    w.stderr += chunk;
+    if (w.stderr.length > 8000) w.stderr = w.stderr.slice(-8000);
+    buf += chunk;
+    const lines = buf.split("\n");
+    buf = lines.pop() ?? "";
+    for (const raw of lines) {
+      const line = raw.trim();
+      let sec = 0;
+      if (line.startsWith("out_time=")) {
+        sec = toSecFromFfmpegTime(line.slice(9));
+      } else if (line.startsWith("out_time_ms=")) {
+        const ms = Number(line.slice(12)) || 0;
+        if (ms > 0) sec = ms / 1_000_000;
+      }
+      if (sec > 0) {
+        // With -copyts, out_time is in the original file timeline
+        const estIdx = Math.floor(sec / SEG_DURATION);
+        if (estIdx > w.currentIdx) w.currentIdx = estIdx;
+      }
+    }
+  });
+
+  proc.on("exit", (code) => {
+    w.exitCode = code;
+    // If primary worker finished the entire file, session is fully ready
+    if (code === 0 && wid === "primary") {
+      session.ready = true;
+      session.progress = 1;
+    }
+    // Auto-kill on-demand workers that have caught up to primary's range
+    pruneWorkers(session);
+  });
+
+  session.workers.push(w);
+  return w;
+}
+
+function killWorker(w) {
+  if (w.proc && !w.proc.killed) {
+    try { w.proc.kill("SIGTERM"); } catch {}
+  }
+  w.exitCode = w.exitCode ?? -1;
+}
+
+/** Kill on-demand workers whose range is now fully covered by existing segments. */
+function pruneWorkers(session) {
+  for (const w of session.workers) {
+    if (w.exitCode !== null || w.id === "primary") continue;
+    // If the segment at the worker's currentIdx already existed before this worker
+    // produced it, the worker has overlapped with another — safe to stop.
+    // Simple heuristic: check if 5 segments ahead all exist
+    let allAhead = true;
+    for (let i = 1; i <= 5; i++) {
+      const idx = w.currentIdx + i;
+      if (idx >= session.totalSegments) break;
+      if (!existsSync(segFilePath(session.outDir, idx))) {
+        allAhead = false;
+        break;
+      }
+    }
+    if (allAhead && w.currentIdx > w.startIdx + 10) {
+      killWorker(w);
+    }
+  }
+}
+
+/** Find a running worker that will produce segIdx soon. */
+function findWorkerFor(session, segIdx) {
+  for (const w of session.workers) {
+    if (w.exitCode !== null) continue;
+    // This worker will produce segIdx if it's between startIdx and
+    // a reasonable distance ahead of currentIdx
+    if (segIdx >= w.startIdx && segIdx <= w.currentIdx + 60) {
+      return w;
+    }
+  }
+  return null;
+}
+
+/** Wait for a file to appear on disk. */
+async function waitForFile(filePath, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(filePath)) return true;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return existsSync(filePath);
+}
+
+/**
+ * Ensure segIdx is available. Returns true if the segment file is ready.
+ * May block while waiting for a worker to produce it, or may spawn
+ * a new on-demand worker if no existing worker covers the range.
+ */
+async function ensureSegment(session, segIdx) {
+  const sp = segFilePath(session.outDir, segIdx);
+  if (existsSync(sp)) return true;
+
+  // Is any active worker going to produce this soon?
+  let w = findWorkerFor(session, segIdx);
+
+  if (!w) {
+    // Need an on-demand worker for this range
+    const active = session.workers.filter((x) => x.exitCode === null && x.id !== "primary");
+    if (active.length >= MAX_WORKERS - 1) {
+      // Evict the farthest on-demand worker
+      active.sort(
+        (a, b) => Math.abs(a.currentIdx - segIdx) - Math.abs(b.currentIdx - segIdx)
+      );
+      killWorker(active[active.length - 1]);
+    }
+    w = startWorker(session, segIdx, `od${segIdx}`);
+  }
+
+  return await waitForFile(sp, SEGMENT_WAIT_MS);
+}
+
+// ── session lifecycle ─────────────────────────────────────
+
+function stopSession(sessionId) {
+  const s = sessions.get(sessionId);
+  if (!s) return;
+  for (const w of s.workers) killWorker(w);
+  sessions.delete(sessionId);
+  rm(s.outDir, { recursive: true, force: true }).catch(() => {});
+}
+
+async function startSession(inputPath, audioIndex) {
+  const probeRaw = await runProbe(inputPath);
+  const probe = mapProbeResult(probeRaw);
+  const durationSec = Number(probeRaw?.format?.duration || 0) || 0;
+
+  if (!probe.video.length) throw new Error("no video stream found");
+  if (!probe.audio.length) throw new Error("no audio stream found");
+
+  const audio = pickAudioStream(probe.audio, audioIndex);
+  if (!audio) throw new Error("audio track not found");
+
+  const transcodeAudio = UNSAFE_AUDIO_CODECS.has((audio.codec || "").toLowerCase());
+  const sessionId = crypto.randomUUID();
+  const outDir = path.join(TMP_ROOT, sessionId);
+  await mkdir(outDir, { recursive: true });
+
+  const totalSegments = Math.max(1, Math.ceil(durationSec / SEG_DURATION));
+
+  const session = {
+    id: sessionId,
+    inputPath,
+    outDir,
+    createdAt: Date.now(),
+    lastAccessAt: Date.now(),
+    audioIndex: audio.index,
+    audioCodec: audio.codec,
+    transcodeAudio,
+    durationSec,
+    totalSegments,
+    workers: [],
+    ready: false,
+    progress: 0,
+  };
+
+  sessions.set(sessionId, session);
+
+  // Primary worker — transcodes linearly from the beginning
+  startWorker(session, 0, "primary");
+
+  return {
+    sessionId,
+    hlsUrl: `http://${HOST}:${PORT}/hls/${sessionId}/index.m3u8`,
+    selectedAudio: audio,
+    transcodeAudio,
+    durationSec,
+    totalSegments,
+  };
+}
+
+/** Compute progress snapshot for status API. */
+function sessionProgress(s) {
+  // Use primary worker's currentIdx as main progress indicator
+  const primary = s.workers.find((w) => w.id === "primary");
+  const primaryIdx = primary ? primary.currentIdx : 0;
+  const processedSec = Math.min(primaryIdx * SEG_DURATION, s.durationSec);
+  const progress = s.ready ? 1 : s.totalSegments > 0 ? Math.min(0.999, primaryIdx / s.totalSegments) : 0;
+  return { processedSec, progress };
+}
+
+// ── file browser ──────────────────────────────────────────
+
+async function listDir(dir) {
+  const abs = path.resolve(dir);
+  const st = await stat(abs);
+  if (!st.isDirectory()) throw new Error("not a directory");
+  const names = await readdir(abs);
+  const rows = [];
+  for (const name of names) {
+    const full = path.join(abs, name);
+    try {
+      const s = await stat(full);
+      rows.push({ name, path: full, isDir: s.isDirectory() });
+    } catch {}
+  }
+  rows.sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name));
+  return rows;
+}
+
+function getMimeByPath(p) {
+  if (p.endsWith(".m3u8")) return "application/vnd.apple.mpegurl";
+  if (p.endsWith(".m4s")) return "video/iso.segment";
+  if (p.endsWith(".mp4")) return "video/mp4";
+  return "application/octet-stream";
+}
+
+function pickFileViaDialog() {
+  return new Promise((resolve, reject) => {
+    if (process.platform !== "darwin") {
+      reject(new Error("file picker currently implemented for macOS only"));
+      return;
+    }
+    const script = 'set p to POSIX path of (choose file with prompt "Select media file")\nreturn p';
+    const p = spawn("osascript", ["-e", script]);
+    let out = "";
+    let err = "";
+    p.stdout.on("data", (d) => (out += d.toString()));
+    p.stderr.on("data", (d) => (err += d.toString()));
+    p.on("error", (e) => reject(new Error(`osascript error: ${e.message}`)));
+    p.on("close", (code) => {
+      if (code !== 0) { reject(new Error(err.trim() || "file picker cancelled")); return; }
+      const filePath = out.trim();
+      if (!filePath) { reject(new Error("no file selected")); return; }
+      resolve(filePath);
+    });
+  });
+}
+
+function helperPageHtml() {
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"/><title>Local Helper</title>
+<style>body{font-family:system-ui,sans-serif;max-width:900px;margin:24px auto;padding:0 12px}input,button{font:inherit}pre{background:#111;color:#dfe;padding:10px;border-radius:8px;max-height:260px;overflow:auto}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}table{width:100%;border-collapse:collapse}td,th{padding:6px;border-bottom:1px solid #ddd}</style></head>
+<body>
+<h1>Local MKV Helper</h1>
+<p>浏览目录并复制绝对路径到网页播放器使用。</p>
+<div class="row"><input id="dir" style="width:520px" value="${os.homedir()}"/><button id="list">列目录</button></div>
+<table><thead><tr><th>类型</th><th>名称</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
+<h3>日志</h3><pre id="log">ready</pre>
+<script>
+const dir=document.getElementById('dir');const rows=document.getElementById('rows');const log=document.getElementById('log');
+const mediaExt=/\\.(mkv|mp4|webm|m4v|mov)$/i;
+function line(t){log.textContent+='\\n'+t;log.scrollTop=log.scrollHeight}
+async function refresh(){const u='/api/fs/list?dir='+encodeURIComponent(dir.value);const r=await fetch(u);const j=await r.json();if(!r.ok){line('error: '+JSON.stringify(j));return}rows.innerHTML='';for(const it of j.items){const tr=document.createElement('tr');tr.innerHTML='<td>'+(it.isDir?'DIR':'FILE')+'</td><td>'+it.name+'</td><td></td>';const td=tr.children[2];if(it.isDir){const b=document.createElement('button');b.textContent='进入';b.onclick=()=>{dir.value=it.path;refresh()};td.appendChild(b)}else if(mediaExt.test(it.name)){const b=document.createElement('button');b.textContent='复制路径';b.onclick=async()=>{await navigator.clipboard.writeText(it.path);line('copied: '+it.path)};td.appendChild(b)}rows.appendChild(tr)}}
+list.onclick=refresh;refresh();
+</script></body></html>`;
+}
+
+// ── request handler ───────────────────────────────────────
+
+async function handleApi(req, res, url) {
+  // CORS preflight
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, {
+      "Access-Control-Allow-Origin": CORS_ORIGIN,
+      "Access-Control-Allow-Headers": "content-type",
+      "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    });
+    res.end();
+    return;
+  }
+
+  // Helper landing page
+  if (req.method === "GET" && url.pathname === "/") {
+    sendText(res, 200, helperPageHtml(), "text/html; charset=utf-8");
+    return;
+  }
+
+  // Health check
+  if (req.method === "GET" && url.pathname === "/api/health") {
+    sendJson(res, 200, { ok: true, host: HOST, port: PORT, sessions: sessions.size });
+    return;
+  }
+
+  // File browser
+  if (req.method === "GET" && url.pathname === "/api/fs/list") {
+    try {
+      const dir = url.searchParams.get("dir") || os.homedir();
+      const items = await listDir(dir);
+      sendJson(res, 200, { dir: path.resolve(dir), items });
+    } catch (e) { sendJson(res, 400, { error: String(e.message || e) }); }
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/fs/pick") {
+    try {
+      const filePath = await pickFileViaDialog();
+      sendJson(res, 200, { path: filePath });
+    } catch (e) { sendJson(res, 500, { error: String(e.message || e) }); }
+    return;
+  }
+
+  // Probe
+  if (req.method === "GET" && url.pathname === "/api/probe") {
+    try {
+      const p = url.searchParams.get("path") || "";
+      if (!p) return sendJson(res, 400, { error: "path is required" });
+      if (!existsSync(p)) return sendJson(res, 404, { error: "file not found" });
+      const probe = mapProbeResult(await runProbe(p));
+      sendJson(res, 200, probe);
+    } catch (e) { sendJson(res, 500, { error: String(e.message || e) }); }
+    return;
+  }
+
+  // ── session APIs ────────────────────────────────────────
+
+  if (req.method === "GET" && url.pathname === "/api/session/list") {
+    const list = [...sessions.values()].map((s) => {
+      const { processedSec, progress } = sessionProgress(s);
+      return {
+        sessionId: s.id, inputPath: s.inputPath,
+        createdAt: s.createdAt, lastAccessAt: s.lastAccessAt,
+        audioIndex: s.audioIndex, audioCodec: s.audioCodec,
+        transcodeAudio: s.transcodeAudio,
+        ready: s.ready, durationSec: s.durationSec,
+        totalSegments: s.totalSegments,
+        processedSec, progress,
+      };
+    });
+    sendJson(res, 200, { items: list });
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/session/status") {
+    const id = String(url.searchParams.get("sessionId") || "").trim();
+    if (!id) return sendJson(res, 400, { error: "sessionId is required" });
+    const s = sessions.get(id);
+    if (!s) return sendJson(res, 404, { error: "session not found" });
+    const { processedSec, progress } = sessionProgress(s);
+    sendJson(res, 200, {
+      sessionId: s.id,
+      ready: s.ready,
+      durationSec: s.durationSec,
+      totalSegments: s.totalSegments,
+      processedSec,
+      progress,
+      workers: s.workers.map((w) => ({
+        id: w.id, startIdx: w.startIdx,
+        currentIdx: w.currentIdx, active: w.exitCode === null,
+      })),
+    });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/session/start") {
+    try {
+      const body = JSON.parse((await readBody(req)) || "{}");
+      const p = String(body.path || "").trim();
+      const audioIndex = Number.isInteger(body.audioIndex) ? body.audioIndex : undefined;
+      if (!p) return sendJson(res, 400, { error: "path is required" });
+      if (!existsSync(p)) return sendJson(res, 404, { error: "file not found" });
+      const s = await startSession(p, audioIndex);
+      sendJson(res, 200, s);
+    } catch (e) { sendJson(res, 500, { error: String(e.message || e) }); }
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/session/stop") {
+    try {
+      const body = JSON.parse((await readBody(req)) || "{}");
+      const id = String(body.sessionId || "").trim();
+      if (!id) return sendJson(res, 400, { error: "sessionId is required" });
+      stopSession(id);
+      sendJson(res, 200, { ok: true });
+    } catch (e) { sendJson(res, 500, { error: String(e.message || e) }); }
+    return;
+  }
+
+  // ── HLS serving (smart on-demand) ──────────────────────
+
+  if (req.method === "GET" && url.pathname.startsWith("/hls/")) {
+    const parts = url.pathname.split("/").filter(Boolean);
+    const sessionId = parts[1] || "";
+    const fileName = parts.slice(2).join("/");
+    const session = sessions.get(sessionId);
+    if (!session) return sendJson(res, 404, { error: "session not found" });
+    session.lastAccessAt = Date.now();
+
+    // Dynamic VOD playlist
+    if (fileName === "index.m3u8") {
+      const playlist = generateVodPlaylist(session);
+      res.writeHead(200, {
+        "Content-Type": "application/vnd.apple.mpegurl",
+        "Cache-Control": "no-cache",
+        "Access-Control-Allow-Origin": CORS_ORIGIN,
+      });
+      res.end(playlist);
+      return;
+    }
+
+    // Init segment (produced by primary worker)
+    if (fileName === "init.mp4") {
+      const initPath = path.join(session.outDir, "init.mp4");
+      const ok = await waitForFile(initPath, SEGMENT_WAIT_MS);
+      if (!ok) return sendJson(res, 504, { error: "init segment timeout" });
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Cache-Control": "public, max-age=86400, immutable",
+        "Access-Control-Allow-Origin": CORS_ORIGIN,
+      });
+      createReadStream(initPath).pipe(res);
+      return;
+    }
+
+    // Media segment — smart serve (block & on-demand transcode)
+    const segMatch = fileName.match(/^seg(\d+)\.m4s$/);
+    if (segMatch) {
+      const segIdx = parseInt(segMatch[1], 10);
+      if (segIdx < 0 || segIdx >= session.totalSegments) {
+        return sendJson(res, 404, { error: "segment out of range" });
+      }
+      const ok = await ensureSegment(session, segIdx);
+      if (!ok) return sendJson(res, 504, { error: "segment transcode timeout" });
+      const sp = segFilePath(session.outDir, segIdx);
+      res.writeHead(200, {
+        "Content-Type": "video/iso.segment",
+        "Cache-Control": "public, max-age=86400, immutable",
+        "Access-Control-Allow-Origin": CORS_ORIGIN,
+      });
+      createReadStream(sp).pipe(res);
+      return;
+    }
+
+    return sendJson(res, 404, { error: "not found" });
+  }
+
+  sendJson(res, 404, { error: "not found" });
+}
+
+// ── bootstrap ─────────────────────────────────────────────
+
+async function ensureTools() {
+  const check = (cmd, label) =>
+    new Promise((resolve, reject) => {
+      const p = spawn(cmd, ["-version"]);
+      p.on("error", () =>
+        reject(new Error(`${label} not found (cmd: ${cmd}). Install ffmpeg, or set HELPER_${label.toUpperCase()}_BIN.`))
+      );
+      p.on("close", (code) =>
+        code === 0 ? resolve() : reject(new Error(`${label} not available (cmd: ${cmd})`))
+      );
+    });
+  await check(FFMPEG_BIN, "ffmpeg");
+  await check(FFPROBE_BIN, "ffprobe");
+}
+
+await mkdir(TMP_ROOT, { recursive: true });
+await ensureTools();
+
+// Session TTL cleanup
+setInterval(() => {
+  const now = Date.now();
+  for (const s of sessions.values()) {
+    if (now - s.lastAccessAt > SESSION_TTL_MS) stopSession(s.id);
+  }
+}, 60_000).unref();
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url || "/", `http://${req.headers.host || `${HOST}:${PORT}`}`);
+  handleApi(req, res, url).catch((e) => {
+    sendJson(res, 500, { error: String(e.message || e) });
+  });
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`helper listening on http://${HOST}:${PORT}`);
+  console.log(`tmp root: ${TMP_ROOT}`);
+});
+
+process.on("SIGINT", () => {
+  for (const s of [...sessions.keys()]) stopSession(s);
+  process.exit(0);
+});
